@@ -196,6 +196,36 @@ class TestSubcentCore(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(logs), 3)
         self.assertEqual([row[3] for row in logs], ["APPROVED", "BLOCKED", "BLOCKED"])
 
+    def test_8_exception_releases_reservation_and_propagates(self) -> None:
+        """8. Se a função protegida levanta, a reserva vai para FAILED (não
+        conta para o orçamento) e a exceção propaga sem ser engolida."""
+        guard = Subcent(max_per_tx=100.0, daily_budget=50.0, db_path=self.db_path)
+
+        @guard.protect
+        def flaky(amount: float, recipient: str, rationale: str) -> str:
+            raise RuntimeError("backend indisponível")
+
+        with self.assertRaises(RuntimeError) as ctx:
+            flaky(amount=4.5, recipient="stripe.com", rationale="Tentativa que falha")
+        self.assertEqual(str(ctx.exception), "backend indisponível")
+
+        logs = self._fetch_logs()
+        self.assertEqual(len(logs), 1)
+        # A reserva é marcada FAILED (não APPROVED): não consome orçamento.
+        self.assertEqual(logs[0][3], "FAILED")
+        self.assertIn("RuntimeError", logs[0][4])
+
+        # Depois do falha, o orçamento continua inteiro: 46.0 caberia
+        # (4.5 + 46.0 = 50.5 > 50 se o FAILED contasse; como não conta, é aprovado).
+        @guard.protect
+        def ok(amount: float, recipient: str, rationale: str) -> str:
+            return "ok"
+
+        self.assertEqual(ok(amount=46.0, recipient="stripe.com", rationale="Depois do falha"), "ok")
+        logs = self._fetch_logs()
+        self.assertEqual(logs[-1][3], "APPROVED")
+        self.assertEqual(logs[-1][0], 46.0)
+
 
 if __name__ == "__main__":
     unittest.main()

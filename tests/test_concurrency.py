@@ -12,6 +12,7 @@ import os
 import sqlite3
 import tempfile
 import threading
+import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from typing import Callable, List, Tuple
@@ -100,6 +101,43 @@ class TestConcurrentBudget(unittest.TestCase):
         committed_total = sum(amount for _, amount in self._committed_rows())
         self.assertLessEqual(committed_total, budget)
         self.assertEqual(approved, int(budget))
+
+    def test_busy_timeout_is_configurable_and_defaults_to_30s(self) -> None:
+        """busy_timeout defaults to 30.0s and accepts a custom positive float."""
+        default_guard = Subcent(max_per_tx=5.0, daily_budget=20.0, db_path=self.db_path)
+        self.assertEqual(default_guard.busy_timeout, 30.0)
+
+        custom_guard = Subcent(max_per_tx=5.0, daily_budget=20.0, db_path=self.db_path, busy_timeout=5.0)
+        self.assertEqual(custom_guard.busy_timeout, 5.0)
+
+        for bad in (0, -1.0, True, "5"):
+            with self.assertRaises(ValueError):
+                Subcent(max_per_tx=5.0, daily_budget=20.0, db_path=self.db_path, busy_timeout=bad)  # type: ignore[arg-type]
+
+    def test_overlapping_concurrent_protect_calls_both_succeed_without_false_block(self) -> None:
+        """Two overlapping @guard.protect calls with sufficient budget both succeed quickly (<30s)."""
+        guard = Subcent(max_per_tx=5.0, daily_budget=10.0, db_path=self.db_path, busy_timeout=5.0)
+        barrier = threading.Barrier(2)
+
+        @guard.protect
+        def pay(amount: float, recipient: str, rationale: str) -> str:
+            barrier.wait(timeout=5.0)
+            return f"paid:{amount}"
+
+        start = time.monotonic()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f1 = pool.submit(pay, 3.0, "stripe.com", "Concurrent payment 1")
+            f2 = pool.submit(pay, 4.0, "stripe.com", "Concurrent payment 2")
+            r1, r2 = f1.result(), f2.result()
+        elapsed = time.monotonic() - start
+
+        self.assertEqual(r1, "paid:3.0")
+        self.assertEqual(r2, "paid:4.0")
+        self.assertLess(elapsed, 5.0)
+        committed = self._committed_rows()
+        self.assertEqual(len(committed), 2)
+        self.assertTrue(all(status == "APPROVED" for status, _ in committed))
+        self.assertEqual(sum(amount for _, amount in committed), 7.0)
 
 
 if __name__ == "__main__":

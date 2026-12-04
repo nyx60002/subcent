@@ -5,6 +5,7 @@ from __future__ import annotations
 import functools
 import inspect
 import sqlite3
+import threading
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -57,17 +58,27 @@ class Subcent:
         allowed_merchants: Optional[List[str]] = None,
         require_rationale: bool = True,
         db_path: str = ".subcent_audit.db",
+        busy_timeout: float = _BUSY_TIMEOUT_SECONDS,
     ) -> None:
+        if (
+            isinstance(busy_timeout, bool)
+            or not isinstance(busy_timeout, (int, float))
+            or float(busy_timeout) <= 0
+        ):
+            raise ValueError(f"Invalid 'busy_timeout': expected a positive number, got {busy_timeout!r}.")
         self.max_per_tx = float(max_per_tx)
         self.daily_budget = float(daily_budget)
         self.allowed_merchants = list(allowed_merchants) if allowed_merchants is not None else None
         self.require_rationale = bool(require_rationale)
         self.db_path = db_path
+        self.busy_timeout = float(busy_timeout)
+        self._write_lock = threading.Lock()
         self._init_db()
 
     def _connect(self) -> sqlite3.Connection:
         """Open an audit-DB connection in autocommit mode with a bounded busy timeout."""
-        conn = sqlite3.connect(self.db_path, isolation_level=None, timeout=_BUSY_TIMEOUT_SECONDS)
+        conn = sqlite3.connect(self.db_path, isolation_level=None, timeout=self.busy_timeout)
+        conn.execute(f"PRAGMA busy_timeout = {int(self.busy_timeout * 1000)}")
         return conn
 
     def _init_db(self) -> None:
@@ -97,21 +108,27 @@ class Subcent:
     def _write_txn(self) -> Iterator[sqlite3.Connection]:
         """Hold SQLite's write lock for the block so read-then-write stays atomic.
 
-        ``BEGIN IMMEDIATE`` takes the RESERVED lock up front, so no other guard or
-        process can insert between our budget SUM and our reservation INSERT. If the
-        lock cannot be acquired we propagate the error and never run the payment,
-        which keeps the engine fail-closed.
+        In-process threads are serialized via ``self._write_lock`` before acquiring
+        SQLite's ``BEGIN IMMEDIATE`` RESERVED lock (which waits up to
+        ``self.busy_timeout`` seconds across processes). If the lock still cannot be
+        acquired within ``busy_timeout``, the error propagates and the payment never
+        runs, keeping the engine fail-closed.
         """
-        conn = self._connect()
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            yield conn
-            conn.execute("COMMIT")
-        except BaseException:
-            conn.execute("ROLLBACK")
-            raise
-        finally:
-            conn.close()
+        with self._write_lock:
+            conn = self._connect()
+            in_txn = False
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                in_txn = True
+                yield conn
+                conn.execute("COMMIT")
+                in_txn = False
+            except BaseException:
+                if in_txn:
+                    conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
 
     def _log_event(
         self,

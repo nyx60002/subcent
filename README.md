@@ -106,6 +106,25 @@ $ subcent audit --db .subcent_audit.db -n 20
 +----------------------------+----------+--------+-------------------+---------------------------------------------------------+
 ```
 
+## Append-only audit trail
+
+`audit_logs` is protected by SQLite triggers created on every `Subcent(...)` initialization:
+
+- `DELETE` on an audit row is rejected.
+- `UPDATE` is allowed only for `PENDING → APPROVED` and `PENDING → FAILED` status
+  transitions (`_finalize` and `_release`). Changing the id, timestamp, amount,
+  recipient or rationale — or rewriting a status to `BLOCKED` — is rejected with
+  a `sqlite3.IntegrityError` naming the Subcent guardrail.
+
+Existing databases are upgraded in place (`CREATE TRIGGER IF NOT EXISTS`), and
+initializing a second guard for the same path is idempotent.
+
+**Trust boundary:** a process that can open the SQLite file can also drop or
+modify the triggers. These guardrails stop ordinary application and operator
+UPDATE/DELETE paths from rewriting history; they are not a full chain-of-custody
+or tamper-evident signature scheme. Protecting the database file itself remains
+the deployment's responsibility.
+
 ## Roadmap
 
 1. **v0.1 — Local SQLite Guardrails (Current):** Zero-dependency decorator (`@guard.protect`), deterministic per-tx and daily UTC budgets, merchant whitelisting, mandatory semantic rationale, and local CLI audit table viewer.

@@ -92,6 +92,38 @@ class Subcent:
                 ON audit_logs (status, timestamp)
                 """
             )
+            # Mechanical append-only guardrails. A holder of the DB file can still
+            # drop triggers, so this is not a full chain-of-custody guarantee; it
+            # prevents ordinary UPDATE/DELETE paths from rewriting history.
+            conn.execute(
+                """
+                CREATE TRIGGER IF NOT EXISTS audit_logs_no_delete
+                BEFORE DELETE ON audit_logs
+                BEGIN
+                    SELECT RAISE(ABORT,
+                        'subcent audit guardrail: audit_logs is append-only; DELETE is not allowed');
+                END
+                """
+            )
+            conn.execute(
+                """
+                CREATE TRIGGER IF NOT EXISTS audit_logs_status_transition_only
+                BEFORE UPDATE ON audit_logs
+                WHEN NOT (
+                    OLD.status = 'PENDING'
+                    AND NEW.status IN ('APPROVED', 'FAILED')
+                    AND NEW.id = OLD.id
+                    AND NEW.timestamp = OLD.timestamp
+                    AND NEW.amount = OLD.amount
+                    AND NEW.recipient = OLD.recipient
+                    AND NEW.rationale = OLD.rationale
+                )
+                BEGIN
+                    SELECT RAISE(ABORT,
+                        'subcent audit guardrail: only PENDING -> APPROVED/FAILED status transitions are allowed');
+                END
+                """
+            )
 
     @contextmanager
     def _write_txn(self) -> Iterator[sqlite3.Connection]:
